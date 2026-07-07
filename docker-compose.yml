@@ -1,0 +1,284 @@
+name: taxi-tripdata-kappa
+
+services:
+  # ---------------------------------------------------------------------------
+  # Kafka en modo KRaft (sin Zookeeper).
+  # ---------------------------------------------------------------------------
+  kafka:
+    image: confluentinc/cp-kafka:7.8.0
+    container_name: kafka
+    hostname: kafka
+    ports:
+      - "${KAFKA_HOST_PORT:-29092}:29092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:29093"
+      CLUSTER_ID: "${KAFKA_CLUSTER_ID}"
+      KAFKA_LISTENERS: "PLAINTEXT://kafka:9092,CONTROLLER://kafka:29093,PLAINTEXT_HOST://0.0.0.0:29092"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: "/var/lib/kafka/data"
+      KAFKA_LOG_RETENTION_HOURS: "${KAFKA_LOG_RETENTION_HOURS:-168}"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "kafka:9092"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 60s
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Creación idempotente del topic
+  # ---------------------------------------------------------------------------
+  kafka-init:
+    image: confluentinc/cp-kafka:7.8.0
+    container_name: kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command: |
+      "
+      echo 'Creando topic ${KAFKA_TOPIC}...'
+      kafka-topics --bootstrap-server kafka:9092 \
+        --create --if-not-exists \
+        --topic ${KAFKA_TOPIC} \
+        --partitions ${KAFKA_TOPIC_PARTITIONS} \
+        --replication-factor ${KAFKA_TOPIC_REPLICATION}
+      echo 'Topics existentes:'
+      kafka-topics --bootstrap-server kafka:9092 --list
+      "
+    restart: "no"
+
+  # ---------------------------------------------------------------------------
+  # Interfaz web (Kafka UI)
+  # ---------------------------------------------------------------------------
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: kafka-ui
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "${KAFKA_UI_PORT:-8080}:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: "local-kappa"
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: "kafka:9092"
+      DYNAMIC_CONFIG_ENABLED: "true"
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Productor de eventos de taxis desde archivo Parquet
+  # ---------------------------------------------------------------------------
+# --- Productor: Yellow Taxi ---
+  producer-yellow:
+    build: ./services/event-producer
+    container_name: producer-yellow
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+      KAFKA_TOPIC: "${KAFKA_TOPIC}"
+      KAFKA_CLIENT_ID: "producer-yellow"
+      EVENT_INTERVAL_SECONDS: "0.05"
+      PARQUET_FILE_PATH: "/app/data/yellow_tripdata_2023-01.parquet" 
+    volumes:
+      - ./data:/app/data:ro
+    restart: unless-stopped
+
+  # --- Productor: Green Taxi ---
+  producer-green:
+    build: ./services/event-producer
+    container_name: producer-green
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+      KAFKA_TOPIC: "${KAFKA_TOPIC}"
+      KAFKA_CLIENT_ID: "producer-green"
+      EVENT_INTERVAL_SECONDS: "0.05"
+      PARQUET_FILE_PATH: "/app/data/green_tripdata_2023-01.parquet" 
+    volumes:
+      - ./data:/app/data:ro
+    restart: unless-stopped
+
+  # --- Productor: FHV ---
+  producer-fhv:
+    build: ./services/event-producer
+    container_name: producer-fhv
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+      KAFKA_TOPIC: "${KAFKA_TOPIC}"
+      KAFKA_CLIENT_ID: "producer-fhv"
+      EVENT_INTERVAL_SECONDS: "0.05"
+      PARQUET_FILE_PATH: "/app/data/fhv_tripdata_2023-01.parquet" 
+    volumes:
+      - ./data:/app/data:ro
+    restart: unless-stopped
+
+  # --- Productor: FHVHV ---
+  producer-fhvhv:
+    build: ./services/event-producer
+    container_name: producer-fhvhv
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+      KAFKA_TOPIC: "${KAFKA_TOPIC}"
+      KAFKA_CLIENT_ID: "producer-fhvhv"
+      EVENT_INTERVAL_SECONDS: "0.05"
+      PARQUET_FILE_PATH: "/app/data/fhvhv_tripdata_2023-01.parquet" 
+    volumes:
+      - ./data:/app/data:ro
+    restart: unless-stopped
+
+
+  # ---------------------------------------------------------------------------
+  # MongoDB
+  # ---------------------------------------------------------------------------
+  mongo:
+    image: mongo:6.0
+    container_name: mongodb
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+    # ESTO ES CLAVE: Le decimos al motor que máximo use 2GB de caché en RAM
+    command: ["mongod", "--wiredTigerCacheSizeGB", "2"] 
+    deploy:
+      resources:
+        limits:
+          memory: 4G # Límite estricto del contenedor
+    restart: unless-stopped
+
+# ---------------------------------------------------------------------------
+  # Consumidor / Stream Processor (Escalado a 3 instancias)
+  # ---------------------------------------------------------------------------
+  # event-consumer:
+  #   build:
+  #     context: ./services/event-consumer
+  #     dockerfile: Dockerfile
+  #   # IMPORTANTE: Quitamos container_name para que Docker pueda crear 3 réplicas
+  #   depends_on:
+  #     kafka:
+  #       condition: service_healthy
+  #     kafka-init:
+  #       condition: service_completed_successfully
+  #     mongo:
+  #       condition: service_started
+  #   environment:
+  #     KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+  #     KAFKA_TOPIC: "${KAFKA_TOPIC}"
+  #     KAFKA_GROUP_ID: "${KAFKA_CONSUMER_GROUP_ID:-taxi-trips-consumer}"
+  #     KAFKA_AUTO_OFFSET_RESET: "${KAFKA_AUTO_OFFSET_RESET:-earliest}"
+  #     BATCH_SIZE: "5000"
+  #     MONGO_URI: "mongodb://mongo:27017/"
+  #     MONGO_DB: "tlc_data"
+  #     MONGO_COLLECTION: "taxi_trips"
+  #     LOG_LEVEL: "${LOG_LEVEL:-INFO}"
+  #   volumes:
+  #     - dead_letter_data:/app/dead_letter
+  #   deploy:
+  #     replicas: 3 # ¡Aquí está el poder de procesamiento en paralelo!
+  #   restart: unless-stopped
+
+# ---------------------------------------------------------------------------
+  # PySpark Consumer (Reemplazo del consumidor Python tradicional)
+  # ---------------------------------------------------------------------------
+  spark-consumer:
+      build: ./services/spark-consumer
+      container_name: spark-consumer
+      depends_on:
+        kafka:
+          condition: service_healthy
+        mongo:
+          condition: service_started
+      volumes:
+        - ./services/spark-consumer:/app
+      restart: unless-stopped
+
+# ---------------------------------------------------------------------------
+  # Interfaz Web para MongoDB
+  # ---------------------------------------------------------------------------
+  mongo-express:
+    image: mongo-express:latest
+    container_name: mongo-express
+    depends_on:
+      - mongo
+    ports:
+      - "${ADMINER_PORT:-8081}:8081"
+    environment:
+      ME_CONFIG_MONGODB_URL: "mongodb://mongo:27017/"
+      ME_CONFIG_BASICAUTH: "false" # Para entrar directo sin login en local
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # ML Forecast Service
+  # ---------------------------------------------------------------------------
+  # ml-service:
+  #   build:
+  #     context: ./services/ml-service
+  #     dockerfile: Dockerfile
+  #   container_name: ml-service
+  #   depends_on:
+  #     postgres:
+  #       condition: service_healthy
+  #   ports:
+  #     - "${ML_SERVICE_PORT:-8000}:8000"
+  #   environment:
+  #     POSTGRES_HOST: "postgres"
+  #     POSTGRES_PORT: "5432"
+  #     POSTGRES_DB: "${POSTGRES_DB}"
+  #     POSTGRES_USER: "${POSTGRES_USER}"
+  #     POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}"
+  #     FORECAST_HORIZON_DAYS: "${FORECAST_HORIZON_DAYS}"
+  #     MIN_HISTORY_DAYS: "${ML_MIN_HISTORY_DAYS}"
+  #     TEST_SIZE_DAYS: "${ML_TEST_SIZE_DAYS}"
+  #     AUTO_RETRAIN_ENABLED: "${ML_AUTO_RETRAIN_ENABLED}"
+  #     RETRAIN_INTERVAL_HOURS: "${ML_RETRAIN_INTERVAL_HOURS}"
+  #     API_HOST: "0.0.0.0"
+  #     API_PORT: "8000"
+  #     LOG_LEVEL: "${LOG_LEVEL}"
+  #   volumes:
+  #     - ml_models_data:/app/models
+  #   healthcheck:
+  #     test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=5)"]
+  #     interval: 30s
+  #     timeout: 10s
+  #     retries: 5
+  #     start_period: 30s
+  #   restart: unless-stopped
+
+volumes:
+  kafka_data:
+    driver: local
+  mongo_data:          # <--- NUEVO: Aquí vivirán tus 100M de documentos BSON
+    driver: local
+  # dead_letter_data:
+  #   driver: local
+  ml_models_data:
+    driver: local
